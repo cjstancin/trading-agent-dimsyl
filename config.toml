@@ -8,9 +8,11 @@ start_date = "2026-10-27"    # site measures "since start" from here
 [risk]
 risk_per_trade_pct = 1.0     # loss if the stop is hit, as % of equity
 max_position_pct = 100       # notional cap per position, % of equity
+max_gross_pct = 100          # all open positions together, no planned leverage
+reserve_bps = 10             # adverse price buffer per side for sizing
 max_positions = 3
 max_trades_per_day = 6
-daily_loss_limit_pct = 2.0   # no new entries for the day past this drawdown
+daily_loss_limit_pct = 2.0   # reserve open risk against this budget and latch breaches all day
 no_new_entries_after = "15:30"
 flatten_at = "15:50"         # everything closed, every day
 
@@ -34,10 +36,13 @@ min_move_pct = 3.0           # "moving": this far from yesterday's close, or 2x 
 poll_seconds = 15
 
 [strategies]
-# "bakeoff" = trade whatever passed the latest bake-off. Or list variant names.
-enabled = "bakeoff"
-# Paper only: if nothing passes, trade the best-ranked variant anyway to gather forward evidence.
-paper_trade_best_if_none_pass = true
+# Weekly rankings are research only. No automatic promotion or fallback.
+enabled = ["gap_early"]
+
+[trial]
+review_trades = 60            # completed paper control trades in the new cohort
+max_gap_exclusive = 5.0       # gap_small inherits every other parameter from gap_early
+stress_bps = 10
 
 [bakeoff]
 # Changed 2026-10-27 after a 60-day pass turned out breakeven over 4 years.
@@ -94,7 +99,7 @@ params = { side = "long", min_gap_pct = 3.0, target_r = 1.5 }
 
 # ---- Filter test (pre-registered 2026-10-27, before any 4-year results were seen) -------------
 # Shadow variants: the live engine records what each WOULD have done (never trades them), and
-# `python -m bull experiment` replays them over years of history. gap_control == the live rule.
+# `python -m bull experiment` replays them over years of history. gap_control is the legacy baseline.
 [[shadow]]
 name = "gap_control"
 strategy = "gap_and_go"

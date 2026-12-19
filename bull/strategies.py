@@ -104,9 +104,9 @@ def gap_and_go(name: str, ctx: DayContext, k: int, p: dict) -> Signal | None:
     n = p.get("range_minutes", 5)
     if not ctx.prev_close or k < 1 or not _after_open(ctx.bars[k].t, n)             or not _in_window(ctx.bars[k].t, "09:30", p.get("last_entry", "10:30")):
         return None
-    gap = (ctx.bars[0].o / ctx.prev_close - 1) * 100
+    gap = round((ctx.bars[0].o / ctx.prev_close - 1) * 100, 10)
     min_gap = p.get("min_gap_pct", 3.0)
-    if abs(gap) < min_gap:
+    if abs(gap) < min_gap or abs(gap) >= p.get("max_gap_exclusive", float("inf")):
         return None
     if p.get("min_rvol"):
         rv = rvol(ctx, n)

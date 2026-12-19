@@ -29,7 +29,7 @@ body { font: 13px/1.4 Inter, system-ui, "Segoe UI", sans-serif; }
 .status { display: flex; align-items: center; gap: 7px; font-weight: 600; white-space: nowrap; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
 .status.trading .dot { background: var(--up); box-shadow: 0 0 8px var(--up); }
-.status.halted .dot, .status.down .dot { background: var(--down); box-shadow: 0 0 8px var(--down); }
+.status.protecting .dot, .status.halted .dot, .status.down .dot { background: var(--down); box-shadow: 0 0 8px var(--down); }
 .status.idle .dot, .status.waiting .dot { background: var(--vwap); }
 .status-msg { color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tape { display: flex; gap: 2px; margin-left: auto; overflow: hidden; flex-shrink: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 4px; padding: 3px 4px; }
@@ -250,7 +250,8 @@ details summary { cursor: pointer; color: var(--dim); padding: 10px 12px; font-w
       <div class="kv">
         <div>Gain since start</div><div id="p-gain">—</div>
         <div>Net P&amp;L</div><div id="p-net">—</div>
-        <div>SPY, same days</div><div id="p-spy">—</div>
+        <div>Gross closed trades</div><div id="p-gross">—</div>
+        <div>SPY buy &amp; hold</div><div id="p-spy">—</div>
       </div>
       <div class="sect">Period returns</div>
       <div class="periods num">
@@ -265,7 +266,8 @@ details summary { cursor: pointer; color: var(--dim); padding: 10px 12px; font-w
         <div>Highest balance</div><div id="k-high">—</div>
         <div>Cash</div><div id="k-cash">—</div>
         <div>Open positions</div><div id="k-open">—</div>
-        <div>Fees + slippage</div><div class="dim">in equity</div>
+        <div>Gross exposure</div><div id="k-gross">—</div>
+        <div>Risk to stops</div><div id="k-risk">—</div>
       </div>
     </div>
   </section>
@@ -312,6 +314,12 @@ details summary { cursor: pointer; color: var(--dim); padding: 10px 12px; font-w
     <div class="scroll" id="cat-wrap"><table class="tbl" id="cat"></table></div>
   </section>
 
+  <section class="c12 panel">
+    <div class="ph"><h2>Opening gap trial</h2><div class="right dim num" id="trial-note"></div></div>
+    <div class="scroll"><table class="tbl" id="trial-table"></table></div>
+    <div class="pb dim" id="trial-dates"></div>
+  </section>
+
   <!-- filter test + learning -->
   <section class="c12 panel">
     <div class="ph"><h2>Filter test</h2><div class="right dim" id="ft-note"></div></div>
@@ -329,7 +337,7 @@ details summary { cursor: pointer; color: var(--dim); padding: 10px 12px; font-w
 
   <!-- row D -->
   <section class="c12 panel">
-    <div class="ph"><h2>Bake-off</h2><div class="right dim" id="bake-note"></div></div>
+    <div class="ph"><h2>Research rankings</h2><div class="right dim" id="bake-note"></div></div>
     <div class="scroll"><table class="tbl" id="bake"></table></div>
   </section>
 
@@ -356,14 +364,14 @@ let scanSort = {key: "gap_pct", dir: 1};
 function daily(s) {
   // P&L per calendar day from Alpaca's daily equity marks.
   const out = {};
-  let prev = s.account.start_equity;
+  for (const d of s.missing_history || []) out[d] = {pnl:null, pct:null, trades:0, wins:0};
   for (const p of s.curve) {
-    out[p.d] = {pnl: p.equity - prev, pct: prev ? (p.equity / prev - 1) * 100 : 0, trades: 0, wins: 0};
-    prev = p.equity;
+    out[p.d] = {pnl:p.net, pct:p.pct, trades: 0, wins: 0};
+
   }
   for (const t of s.trades) {
     const d = t.t_entry.slice(0, 10);
-    out[d] = out[d] || {pnl: 0, pct: 0, trades: 0, wins: 0};
+    out[d] = out[d] || {pnl: null, pct: null, trades: 0, wins: 0};
     if (t.pnl != null) { out[d].trades++; if (t.pnl > 0) out[d].wins++; }
   }
   return out;
@@ -384,7 +392,7 @@ function renderTop(s) {
   const e = s.engine;
   let st = e.state || "unknown", msg = e.message || "";
   if (e.stale && st !== "closed") { st = "down"; msg = "Engine not responding."; }
-  const labels = {trading: "Trading", closed: "Market closed", waiting: "Waiting", done: "Flat for the day", halted: "Stopped for today", idle: "Not trading", down: "Engine down", unknown: "Unknown"};
+  const labels = {protecting:"Checking stops", trading: "Trading", closed: "Market closed", waiting: "Waiting", done: "Flat for the day", halted: "Stopped for today", idle: "Not trading", down: "Engine down", unknown: "Unknown"};
   $("status").className = "status " + st;
   $("status-label").textContent = labels[st] || st;
   $("status-msg").textContent = msg;
@@ -393,7 +401,7 @@ function renderTop(s) {
 
 /* ---------- tiles ---------- */
 function renderTiles(s) {
-  const closed = s.trades.filter(t => t.pnl != null).slice().reverse();
+  const closed = s.trades.filter(t => t.pnl != null).sort((a,b) => a.t_exit.localeCompare(b.t_exit));
   const wins = closed.filter(t => t.pnl > 0), losses = closed.filter(t => t.pnl <= 0);
   $("t-count").textContent = closed.length;
   const byDay = daily(s), days = Object.keys(byDay).sort();
@@ -411,7 +419,7 @@ function renderTiles(s) {
   $("t-ratio-sub").innerHTML = `<span class="blue">${money(aw)}</span> / <span class="down">${money(al)}</span>`;
 
   const tr = streaks(closed.map(t => t.pnl > 0));
-  const dr = streaks(days.filter(d => byDay[d].trades).map(d => byDay[d].pnl > 0));
+  const dr = streaks(days.filter(d => byDay[d].trades && byDay[d].pnl != null).map(d => byDay[d].pnl > 0));
   for (const [id, r] of [["s-days", dr], ["s-trades", tr]]) {
     $(id).textContent = Math.abs(r.cur);
     $(id).className = "n num" + (r.cur < 0 ? " down" : "");
@@ -442,6 +450,11 @@ function renderBalance(s) {
   const padL = 76, padR = 14, padT = 12, padB = 26;
   let ys, spy = null, labels;
   if (balView === "all") {
+    if (s.missing_history?.length) {
+      svg.innerHTML = "";
+      $("bal-legend").textContent = "Missing broker marks for " + s.missing_history.join(", ");
+      return;
+    }
     ys = s.curve.map(p => p.equity);
     const base = s.account.start_equity;
     spy = s.curve.map(p => p.spy_pct == null ? null : base * (1 + p.spy_pct / 100));
@@ -467,7 +480,7 @@ function renderBalance(s) {
   g += `<defs><linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${css("--blue")}" stop-opacity=".38"/><stop offset="1" stop-color="${css("--blue")}" stop-opacity="0"/></linearGradient></defs>`;
   g += `<path d="${line} L${X(ys.length - 1)} ${H - padB} L${X(0)} ${H - padB} Z" fill="url(#bg)"/>`;
   if (spy) {
-    const sp = spy.map((v, i) => v == null ? "" : (i ? "L" : "M") + X(i).toFixed(1) + " " + Y(v).toFixed(1)).join(" ");
+    const sp = spy.map((v, i) => v == null ? "" : (spy[i-1] == null ? "M" : "L") + X(i).toFixed(1) + " " + Y(v).toFixed(1)).join(" ");
     g += `<path d="${sp}" fill="none" stroke="${css("--spy")}" stroke-width="1.6" stroke-dasharray="5 4"/>`;
   }
   g += `<path d="${line}" fill="none" stroke="${css("--blue")}" stroke-width="2.4"/>`;
@@ -484,20 +497,23 @@ function renderPerf(s) {
   $("p-gain").innerHTML = `<span class="${cls(a.since_start_pct)}">${pct(a.since_start_pct)}</span>`;
   $("p-net").innerHTML = `<span class="${cls(net)}">${money(net, true)}</span>`;
   $("p-spy").innerHTML = `<span class="${cls(a.spy_since_start_pct)}">${pct(a.spy_since_start_pct)}</span>`;
-  const now = new Date(s.now), iso = (d) => d.toISOString().slice(0, 10);
-  const weekStart = new Date(now); weekStart.setDate(now.getDate() - ((now.getDay() + 6) % 7));
-  const sumPct = (from) => (days.filter(d => d >= from).reduce((m, d) => m * (1 + byDay[d].pct / 100), 1) - 1) * 100;
+  $("p-gross").textContent = money(s.totals?.gross, true);
+  const now = new Date(s.now.slice(0,10) + "T00:00:00Z"), iso = (d) => d.toISOString().slice(0, 10);
+  const weekStart = new Date(now); weekStart.setUTCDate(now.getUTCDate() - ((now.getUTCDay() + 6) % 7));
+  const sumPct = (from) => days.some(d => d >= from && byDay[d].pct == null) ? null : (days.filter(d => d >= from).reduce((m, d) => m * (1 + byDay[d].pct / 100), 1) - 1) * 100;
   const traded = days.filter(d => byDay[d].trades);
   $("r-d").innerHTML = `<span class="${cls(a.day_pct)}">${pct(a.day_pct)}</span>`;
   const w = sumPct(iso(weekStart)), m = sumPct(s.now.slice(0, 8) + "01");
-  const avg = traded.length ? traded.reduce((x, d) => x + byDay[d].pct, 0) / traded.length : null;
+  const avg = traded.length && !s.missing_history?.length ? traded.reduce((x, d) => x + byDay[d].pct, 0) / traded.length : null;
   $("r-w").innerHTML = `<span class="${cls(w)}">${pct(w)}</span>`;
   $("r-m").innerHTML = `<span class="${cls(m)}">${pct(m)}</span>`;
   $("r-a").innerHTML = `<span class="${cls(avg)}">${pct(avg)}</span>`;
   let peak = a.start_equity, dd = 0;
   for (const p of s.curve) { peak = Math.max(peak, p.equity); dd = Math.max(dd, (peak - p.equity) / peak * 100); }
-  $("k-dd").textContent = dd.toFixed(2) + "%";
-  $("k-high").textContent = money(Math.max(peak, a.equity));
+  $("k-dd").textContent = s.missing_history?.length ? "—" : dd.toFixed(2) + "%";
+  $("k-gross").textContent = money(s.positions.reduce((v,p) => v+p.qty*p.price,0));
+  $("k-risk").textContent = s.positions.length ? money(s.engine?.stop_risk) : money(0);
+  $("k-high").textContent = s.missing_history?.length ? "—" : money(Math.max(peak, a.equity));
   $("k-cash").textContent = money(a.cash);
   $("k-open").textContent = s.positions.length;
 }
@@ -524,10 +540,10 @@ function renderCalendarDetail(s) {
   const fill = (t, price) => t ? `${esc(t.slice(11, 16))} · ${money(price)}` : "—";
   const pnl = trades.reduce((sum, t) => sum + (t.pnl ?? 0), 0);
   let html = `<div class="ph"><h2 id="cal-detail-title">${esc(day)}</h2>`;
-  if (trades.length) html += `<span class="right dim">${trades.length} ${trades.length === 1 ? "trade" : "trades"} · Realized <b class="num ${cls(pnl)}">${money(pnl, true)}</b></span>`;
+  if (trades.length) html += `<span class="right dim">${trades.length} ${trades.length === 1 ? "trade" : "trades"} · Gross <b class="num ${cls(pnl)}">${money(pnl, true)}</b></span>`;
   html += "</div>";
   html += trades.length
-    ? `<div class="scroll"><table class="tbl"><thead><tr><th>SYMBOL</th><th>SIDE</th><th>SHARES</th><th>ENTRY (ET)</th><th>EXIT (ET)</th><th>EXIT REASON</th><th>FILL P&amp;L</th></tr></thead><tbody>` +
+    ? `<div class="scroll"><table class="tbl"><thead><tr><th>SYMBOL</th><th>SIDE</th><th>SHARES</th><th>ENTRY (ET)</th><th>EXIT (ET)</th><th>EXIT REASON</th><th>GROSS P&amp;L</th></tr></thead><tbody>` +
       trades.map(t => `<tr><td>${esc(t.symbol)}</td><td>${esc(t.side)}</td><td>${esc(t.qty)}</td><td>${fill(t.t_entry, t.entry)}</td><td>${fill(t.t_exit, t.exit)}</td><td>${t.reason === "close" ? "Market close-out" : esc(reasonText[t.reason] ?? t.reason)}</td><td class="${cls(t.pnl)}">${money(t.pnl, true)}</td></tr>`).join("") + "</tbody></table></div>"
     : `<div class="empty">${calendarEmpty(s, calDay)}</div>`;
   if (html !== calendarDetailMarkup) {
@@ -545,11 +561,11 @@ function renderCalendar(s) {
   const first = new Date(Y, M - 1, 1), start = new Date(first); start.setDate(1 - first.getDay());
   const today = s.now.slice(0, 10);
   let html = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Total"].map(d => `<div class="hd">${d}</div>`).join("");
-  let mTrades = 0, mWins = 0, mPnl = 0, mPct = 1;
+  let monthGap = false, mTrades = 0, mWins = 0, mPnl = 0, mPct = 1;
   for (let wk = 0; wk < 6; wk++) {
     const rowStart = new Date(start); rowStart.setDate(start.getDate() + wk * 7);
     if (wk > 0 && rowStart.getMonth() !== M - 1) break;
-    let wPnl = 0, wPct = 1, wAny = false;
+    let weekGap = false, wPnl = 0, wPct = 1, wAny = false;
     for (let i = 0; i < 7; i++) {
       const d = new Date(start); d.setDate(start.getDate() + wk * 7 + i);
       const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -562,7 +578,11 @@ function renderCalendar(s) {
         : calendarEmpty(s, key);
       const label = `${d.toLocaleDateString(undefined, {month: "long", day: "numeric", year: "numeric"})}, ${trades.length} ${trades.length === 1 ? "trade" : "trades"}`;
       let cellClass = "day", cell = `<span class="p dim">${d.getDate()}</span>`;
-      if (r && (r.trades || Math.abs(r.pnl) > 0.004)) {
+      if (r && r.pnl == null) {
+        weekGap = monthGap = true;
+        mTrades += r.trades; mWins += r.wins;
+        cell += '<span class="p dim">Missing</span>';
+      } else if (r && (r.trades || Math.abs(r.pnl) > 0.004)) {
         wPnl += r.pnl; wPct *= 1 + r.pct / 100; wAny = true;
         mTrades += r.trades; mWins += r.wins; mPnl += r.pnl; mPct *= 1 + r.pct / 100;
         cellClass += r.pnl >= 0 ? " win" : " loss";
@@ -572,7 +592,7 @@ function renderCalendar(s) {
       const align = i < 2 ? " start" : i > 4 ? " end" : "";
       html += `<button type="button" class="${cellClass}" data-day="${key}" aria-label="${esc(label)}" aria-controls="cal-detail">${cell}<span class="day-preview${align}" aria-hidden="true">${preview}</span></button>`;
     }
-    html += wAny ? `<div class="day total ${wPnl >= 0 ? "win" : "loss"}"><span class="p">${money(wPnl, true)}</span><span class="q">${pct((wPct - 1) * 100)}</span></div>` : `<div class="day total"><span class="p dim">—</span></div>`;
+    html += wAny && !weekGap ? `<div class="day total ${wPnl >= 0 ? "win" : "loss"}"><span class="p">${money(wPnl, true)}</span><span class="q">${pct((wPct - 1) * 100)}</span></div>` : `<div class="day total"><span class="p dim">—</span></div>`;
   }
   if (html !== calendarMarkup) {
     const focusedDay = document.activeElement?.dataset.day;
@@ -580,7 +600,7 @@ function renderCalendar(s) {
     calendarMarkup = html;
     if (focusedDay) $("cal").querySelector(`[data-day="${focusedDay}"]`)?.focus({preventScroll: true});
   }
-  $("cal-sum").innerHTML = `<div>Trades<b>${mTrades}</b></div><div>Wins<b>${mWins}</b></div><div>Profit<b class="${cls(mPnl)}">${money(mPnl, true)}</b></div><div>Percent<b class="${cls(mPct - 1)}">${pct((mPct - 1) * 100)}</b></div>`;
+  $("cal-sum").innerHTML = `<div>Trades<b>${mTrades}</b></div><div>Wins<b>${mWins}</b></div><div>Net<b class="${cls(mPnl)}">${money(monthGap ? null : mPnl, true)}</b></div><div>Percent<b class="${cls(mPct - 1)}">${pct(monthGap ? null : (mPct - 1) * 100)}</b></div>`;
   renderCalendarDetail(s);
 }
 
@@ -610,7 +630,7 @@ function renderTables(s) {
   rows.sort((a, b) => b.t.localeCompare(a.t));
   $("log-count").textContent = rows.length ? `${rows.length} fills` : "";
   $("tlog").innerHTML = rows.length
-    ? `<thead><tr><th>TIME</th><th class="l">SYM</th><th class="l">SIDE</th><th>PRICE</th><th>P&amp;L</th></tr></thead><tbody>` +
+    ? `<thead><tr><th>TIME</th><th class="l">SYM</th><th class="l">SIDE</th><th>PRICE</th><th>GROSS P&amp;L</th></tr></thead><tbody>` +
       rows.slice(0, 150).map(r => `<tr class="click" data-sym="${esc(r.sym)}" title="${esc(r.note)}"><td>${esc(r.t.slice(5, 10))} ${esc(r.t.slice(11, 16))}</td><td class="l">${esc(r.sym)}</td><td class="l"><span class="tri ${r.up ? "up" : "down"}">${r.up ? "▲" : "▼"}</span> ${r.what}</td><td>$${px(r.price)}</td><td class="${cls(r.pnl)}">${r.pnl == null ? "" : money(r.pnl, true)}</td></tr>`).join("") + "</tbody>"
     : `<tbody><tr><td class="empty">No trades yet.</td></tr></tbody>`;
 
@@ -639,14 +659,27 @@ function renderTables(s) {
 }
 
 /* ---------- filter test + journal ---------- */
-const FILTER_LABEL = {gap_control: "Control (live rule)", gap_early: "Enter by 9:40 only", gap_big5: "Gap 5%+ only",
+const FILTER_LABEL = {gap_control: "Legacy baseline", gap_early: "Paper control · early", gap_big5: "Gap 5%+ only",
   gap_rvol2: "Rel. volume 2x+", gap_atr: "ATR-sized stop", gap_all_filters: "All filters"};
+function renderTrial(t) {
+  const ready = t && t.paper_trades >= t.review_trades;
+  $("trial-note").textContent = t ? `${t.paper_trades} / ${t.review_trades} paper closes · ${ready ? "Review due" : "Collecting"}` : "Journal unavailable";
+  $("trial-dates").textContent = t
+    ? [t.start ? `${t.days} matched sessions since ${t.start}` : "Waiting for the first complete opening scan",
+       t.excluded ? `${t.excluded} incomplete` : "", "Equal daily capital · simulated fills after fees"].filter(Boolean).join(" · ") : "";
+  $("trial-table").innerHTML = t ? `<thead><tr><th>SIMULATION</th><th>TRADES</th><th>NET · ${t.slippage_bps} BP</th><th>NET · ${t.stress_bps} BP</th><th>MAX DD</th></tr></thead><tbody>` +
+    t.books.map(b => `<tr><td>${b.name === "gap_early" ? "Control · 3%+" : "Shadow · 3% to under " + t.max_gap + "%"}</td>
+      <td>${b.trades}</td><td class="${cls(b.net)}">${money(t.days ? b.net : null,true)}</td>
+      <td class="${cls(b.stress_net)}">${money(t.days ? b.stress_net : null,true)}</td>
+      <td>${pct(t.days ? -b.drawdown_pct : null)}</td></tr>`).join("") + "</tbody>" : "";
+}
 function renderLearning(s) {
+  renderTrial(s.trial);
   const ex = s.experiment, jn = s.journal, order = s.shadow_order || [];
   const ctrlR = ex?.results?.gap_control?.mean_r;
   $("ft-note").textContent = ex ? `4 yrs ${ex.period[0]} → ${ex.period[1]} · SPY ${pct(ex.spy_return_pct)}` : "4-year test running";
   const fw = (n) => jn?.shadow?.[n];
-  $("filters").innerHTML = `<thead><tr class="grp"><th></th><th colspan="5">4-year backtest</th><th colspan="3">Live shadow (forward)</th></tr>
+  $("filters").innerHTML = `<thead><tr class="grp"><th></th><th colspan="5">4-year backtest</th><th colspan="3">All signals · before portfolio caps</th></tr>
     <tr><th>FILTER</th><th>TRADES</th><th>WIN %</th><th>NET</th><th>AVG R</th><th>vs CTRL</th><th>TRADES</th><th>WIN %</th><th>AVG R</th></tr></thead><tbody>` +
     order.map(n => {
       const m = ex?.results?.[n], f = fw(n), vc = m?.vs_control;
@@ -657,7 +690,7 @@ function renderLearning(s) {
         <td>${f ? f.n : 0}</td><td>${f?.win_rate ?? "—"}</td><td class="${cls(f?.avg_r)}">${f?.avg_r != null ? f.avg_r.toFixed(2) : "—"}</td></tr>`;
     }).join("") + "</tbody>";
 
-  $("wl-note").textContent = jn ? `${jn.days} day${jn.days === 1 ? "" : "s"} journaled · ${jn.real.n} real trades` : "";
+  $("wl-note").textContent = jn ? `${jn.days} day${jn.days === 1 ? "" : "s"} journaled · ${jn.real.n} paper trades` : "";
   const lt = jn?.loss_types || {};
   const names = ["setup failed", "gave back", "bad fill", "market down"];
   $("loss-types").innerHTML = names.map(n => `<span>${n}<b class="${lt[n] ? "down" : "dim"}">${lt[n] || 0}</b></span>`).join("");

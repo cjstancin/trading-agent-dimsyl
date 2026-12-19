@@ -7,13 +7,14 @@ plain label of why. Around 300 bytes a row, so years of trading stay well under 
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import logging
 from collections import defaultdict
 from datetime import date, datetime
 
-from .backtest import simulate_exit
-from .config import ET, runtime_dir
+from .backtest import run_portfolio, simulate_exit
+from .config import ET, hhmm, runtime_dir
 from .models import Bar, Signal
 from .risk import sell_fees, size_position
 
@@ -21,7 +22,7 @@ log = logging.getLogger("bull.journal")
 
 FIELDS = ["date", "kind", "variant", "symbol", "side", "t_entry", "entry", "stop", "target", "qty",
           "t_exit", "exit", "reason", "pnl", "r", "gap_pct", "rvol", "atr_pct", "stop_pct", "minute",
-          "spy_chg", "mae_r", "mfe_r", "loss_type", "features_source"]
+          "spy_chg", "mae_r", "mfe_r", "loss_type", "trial_json", "features_source"]
 FEATURES = ["gap_pct", "rvol", "atr_pct", "stop_pct", "minute", "spy_chg"]
 
 
@@ -120,20 +121,93 @@ def _real_rows(day: date, trips: list[dict], entry_events: list[dict], bars: dic
     return rows
 
 
+TRIAL_BOOKS = ("gap_early", "gap_small")
+
+
+def trial_id(cfg: dict) -> str:
+    """Keep future changes to costs, selection or sizing out of this cohort."""
+    policy = [cfg[k] for k in ("risk", "costs", "watchlist", "trial", "strategies")]
+    policy.append(next(v for v in cfg["shadow"] if v["name"] == "gap_early"))
+    return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def _trial_day(day, signals, equity, cfg, complete, cohort):
+    """Start both books with the same daily capital and use observed signal order for ties."""
+    result = {"equity": equity, "complete": complete}
+    portfolio = {**cfg, "account": {**cfg["account"], "start_equity": equity}}
+    for name in TRIAL_BOOKS:
+        book = {}
+        for label, bps in (("net", cfg["costs"]["slippage_bps"]), ("stress_net", cfg["trial"]["stress_bps"])):
+            candidates = []
+            for sig, rows, k in signals:
+                if sig.variant != name:
+                    continue
+                ex = simulate_exit(rows, k, sig, bps, cfg["risk"]["flatten_at"])
+                if ex:
+                    if ex.reason == "close" and ex.t_exit.time() < hhmm(cfg["risk"]["flatten_at"]):
+                        result["complete"] = False
+                    candidates.append((sig, ex))
+            trades = run_portfolio({day: candidates}, portfolio)
+            book[label] = round(sum(t.pnl for t in trades), 2)
+            if label == "net":
+                book["fills"] = [[t.symbol, t.qty, t.pnl] for t in trades]
+        result[name] = book
+    return {"date": day.isoformat(), "kind": "trial_day", "variant": cohort,
+            "trial_json": json.dumps(result, separators=(",", ":"))}
+
+
+def trial_summary(cfg: dict) -> dict:
+    rows = _read_rows()
+    cohort = trial_id(cfg)
+    observations = {r["date"]: json.loads(r["trial_json"]) for r in rows
+                    if r["kind"] == "trial_day" and r["variant"] == cohort}
+    dates = sorted(d for d, record in observations.items() if record["complete"])
+    paper = sum(r["kind"] == "real" and r["variant"] == "gap_early" and r["date"] in dates
+                and bool(r.get("t_exit")) for r in rows)
+    books = []
+    for name in TRIAL_BOOKS:
+        days = [observations[d][name] for d in dates]
+        peak = equity = observations[dates[0]]["equity"] if dates else 0
+        drawdown = 0
+        for rec in days:
+            equity += rec["net"]
+            peak = max(peak, equity)
+            drawdown = max(drawdown, (peak - equity) / peak * 100)
+        books.append({"name": name, "trades": sum(len(d["fills"]) for d in days),
+                      "net": round(sum(d["net"] for d in days), 2),
+                      "stress_net": round(sum(d["stress_net"] for d in days), 2),
+                      "drawdown_pct": round(drawdown, 2)})
+    return {"days": len(dates), "start": dates[0] if dates else None, "excluded": len(observations)-len(dates),
+            "paper_trades": paper, "review_trades": cfg["trial"]["review_trades"], "books": books,
+            "stress_bps": cfg["trial"]["stress_bps"], "slippage_bps": cfg["costs"]["slippage_bps"],
+            "max_gap": cfg["trial"]["max_gap_exclusive"]}
+
+
 def close_day(day: date, trips: list[dict], entry_events: list[dict], shadows: list[dict],
-              bars: dict[str, list[Bar]], spy_day_chg: float | None, equity: float, cfg: dict) -> int:
+              bars: dict[str, list[Bar]], spy_day_chg: float | None, equity: float, cfg: dict,
+              *, trial: bool | None = None, cohort: str | None = None) -> int:
     """Commit a whole session once all of its broker round trips are closed."""
     existing = _read_rows()
     if any(r["date"] == day.isoformat() for r in existing):
         return 0
     rows = _real_rows(day, trips, entry_events, bars, spy_day_chg)
+    signals = []
+    complete = bool(trial) and equity > 0
     for s in shadows:
         sym_bars = bars.get(s["symbol"], [])
         t_sig = datetime.fromisoformat(s["t"])
         k = next((i for i, b in enumerate(sym_bars) if b.t == t_sig), None)
         if k is None:
+            if s["variant"] in TRIAL_BOOKS:
+                complete = False
             continue
         sig = Signal(s["variant"], s["symbol"], s["side"], t_sig, s["ref"], s["stop"], s["target"], s["why"])
+        if sig.variant in TRIAL_BOOKS:
+            signals.append((sig, sym_bars, k))
+            if k + 1 >= len(sym_bars):
+                complete = False
+        if sig.variant == "gap_small":
+            continue  # only report this challenger as a budgeted portfolio
         ex = simulate_exit(sym_bars, k, sig, cfg["costs"]["slippage_bps"], cfg["risk"]["flatten_at"])
         if ex is None:
             continue
@@ -145,10 +219,12 @@ def close_day(day: date, trips: list[dict], entry_events: list[dict], shadows: l
         rows.append(_row(day, "shadow", s["variant"], s["symbol"], s["side"], ex.t_entry, ex.entry, sig.stop,
                          sig.target, qty, ex.t_exit, ex.exit, ex.reason, pnl, s.get("features") or {},
                          sym_bars, spy_day_chg))
+    if trial is not None:
+        rows.append(_trial_day(day, signals, equity, cfg, complete, cohort or trial_id(cfg)))
     if not rows:  # still mark the day so we don't redo it; a row with only a date is cheap
         rows.append({"date": day.isoformat(), "kind": "none"})
     _write_rows(existing + rows)
-    return sum(1 for r in rows if r.get("kind") != "none")
+    return sum(1 for r in rows if r.get("kind") in ("real", "shadow"))
 
 
 def reconcile_day(day: date, trips: list[dict], entry_events: list[dict],
@@ -199,11 +275,12 @@ def summary() -> dict:
         r["r"] = float(r["r"])
         r["pnl"] = float(r["pnl"])
 
-    def agg(rs):
+    def agg(rs, *, paper=False):
         n = len(rs)
+        amount = "gross" if paper else "net"
         return {"n": n, "win_rate": round(sum(x["pnl"] > 0 for x in rs) / n * 100, 1) if n else None,
                 "avg_r": round(sum(x["r"] for x in rs) / n, 3) if n else None,
-                "total_r": round(sum(x["r"] for x in rs), 2), "net": round(sum(x["pnl"] for x in rs), 2)}
+                "total_r": round(sum(x["r"] for x in rs), 2), amount: round(sum(x["pnl"] for x in rs), 2)}
 
     by_var = defaultdict(list)
     for r in rows:
@@ -216,7 +293,7 @@ def summary() -> dict:
         g = defaultdict(list)
         for r in basis:
             g[_bucket(r.get(key), edges)].append(r)
-        buckets[name] = {label: agg(g[label]) for _, _, label in edges if g[label]}
+        buckets[name] = {label: agg(g[label], paper=basis is real) for _, _, label in edges if g[label]}
     losses = defaultdict(int)
     for r in real:
         if r.get("loss_type"):
@@ -224,7 +301,7 @@ def summary() -> dict:
     days = journaled_days()
     return {
         "days": len(days),
-        "real": agg(real),
+        "real": agg(real, paper=True),
         "shadow": {v: agg(rs) for v, rs in sorted(by_var.items())},
         "loss_types": dict(losses),
         "buckets": buckets,

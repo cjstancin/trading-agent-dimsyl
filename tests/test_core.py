@@ -164,7 +164,9 @@ class BacktestTests(unittest.TestCase):
         for i in range(5):
             s = Signal("v", f"S{i}", "long", t(10, i), 100.0, 99.0, 102.0, "")
             cands[DAY].append((s, Exit(t(10, i + 1), t(11, 0), 100.0, 102.0, "target")))
-        trades = run_portfolio(cands, CFG)
+        # Isolate the slot cap. At 1% per setup the portfolio budget binds first.
+        cfg = {**CFG, "risk": {**CFG["risk"], "risk_per_trade_pct": 0.2}}
+        trades = run_portfolio(cands, cfg)
         self.assertEqual(len(trades), CFG["risk"]["max_positions"])
         m = metrics(trades, 5000, [DAY])
         self.assertEqual(m["trades"], 3)

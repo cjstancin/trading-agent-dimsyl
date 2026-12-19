@@ -76,5 +76,5 @@ def summarize(trips: list[dict]) -> dict:
     return {
         "trades": len(closed),
         "win_rate": round(len(wins) / len(closed) * 100, 1) if closed else None,
-        "net": round(sum(t["pnl"] for t in closed), 2),
+        "gross": round(sum(t["pnl"] for t in closed), 2),
     }

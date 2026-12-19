@@ -12,7 +12,7 @@ from datetime import date, datetime
 
 from .config import hhmm
 from .models import Bar, DayContext, Signal
-from .risk import sell_fees, size_position
+from .risk import DayState, entry_block, sell_fees
 from .strategies import evaluate
 
 
@@ -92,24 +92,32 @@ def day_candidates(variants: list[dict], ctx: DayContext, cfg: dict) -> list[tup
 
 
 def run_portfolio(cands: dict[date, list[tuple[Signal, Exit]]], cfg: dict) -> list[Trade]:
-    """Apply the live risk rules day by day: sizing off equity, max positions, trade and loss caps."""
+    """One portfolio per variant. Do not release a slot using a same-minute exit."""
     risk, costs = cfg["risk"], cfg["costs"]
     equity = float(cfg["account"]["start_equity"])
     trades: list[Trade] = []
     for day in sorted(cands):
-        start_equity = equity
-        open_exits: list[tuple[datetime, float]] = []
-        taken = 0
+        state = DayState()
+        active = []
+        # Stable ordering retains the observed watchlist priority for equal timestamps.
         for sig, ex in sorted(cands[day], key=lambda c: c[1].t_entry):
-            if ex.t_entry.time() >= hhmm(risk["no_new_entries_after"]):
-                continue
-            realized_before = sum(p for t, p in open_exits if t <= ex.t_entry)
-            if realized_before / start_equity * 100 <= -risk["daily_loss_limit_pct"]:
+            state.gross = state.stop_risk = 0.0
+            remaining = []
+            for prior, fill, qty, pnl in active:
+                if fill.t_exit < ex.t_entry:
+                    state.realized += pnl
+                else:
+                    state.reserve(qty, fill.entry, prior.stop, risk)
+                    remaining.append((prior, fill, qty, pnl))
+            active = remaining
+            state.open_positions = len(active)
+            if state.realized <= -equity * risk["daily_loss_limit_pct"] / 100:
                 break
-            live = [t for t, _ in open_exits if t > ex.t_entry]
-            if len(live) >= risk["max_positions"] or taken >= risk["max_trades_per_day"]:
+            if entry_block(state, ex.t_entry, sig.variant, sig.symbol, risk):
                 continue
-            qty = size_position(start_equity, start_equity, sig.ref, sig.stop, risk)
+            # No broker margin constraint in simulation. The same aggregate gross limit
+            # applies in both paths, without taking a second haircut on unused cash.
+            qty = state.quantity(equity, math.inf, sig.ref, sig.stop, risk)
             if qty < 1:
                 continue
             sgn = 1 if sig.side == "long" else -1
@@ -117,13 +125,13 @@ def run_portfolio(cands: dict[date, list[tuple[Signal, Exit]]], cfg: dict) -> li
             fees = sell_fees(sell_px, qty, costs)
             pnl = sgn * (ex.exit - ex.entry) * qty - fees
             r = pnl / (sig.risk_per_share * qty) if sig.risk_per_share else 0.0
-            open_exits.append((ex.t_exit, pnl))
-            taken += 1
+            active.append((sig, ex, qty, pnl))
+            state.trades_today += 1
+            state.taken.add((sig.variant, sig.symbol))
             trades.append(Trade(sig.variant, sig.symbol, sig.side, day.isoformat(), ex.t_entry.isoformat(),
                                 ex.t_exit.isoformat(), round(ex.entry, 4), round(ex.exit, 4), qty, ex.reason,
                                 round(fees, 4), round(pnl, 2), round(r, 3), sig.why))
-        day_pnl = sum(p for _, p in open_exits)
-        equity += day_pnl
+        equity += state.realized + sum(p for _, _, _, p in active)
     return trades
 
 

@@ -2,8 +2,8 @@
 
 Candidates are the [[variant]] methods plus the pre-registered [[shadow]] filters. "Proven" is
 the [bakeoff] rule: enough trades, net profit, a t-stat on mean R of at least min_t_stat, and
-profitable in most years. Writes runtime/bakeoff.json (read by the engine and site) and
-runtime/bakeoff-trades.json.
+profitable in most years. Writes runtime/bakeoff.json (read by the site) and
+runtime/bakeoff-trades.json. These outputs never select paper entries.
 """
 from __future__ import annotations
 
