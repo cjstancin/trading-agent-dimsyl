@@ -14,14 +14,13 @@ from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from alpaca.trading.enums import QueryOrderStatus
-from alpaca.trading.requests import GetOrdersRequest, GetPortfolioHistoryRequest
+from alpaca.trading.requests import GetCalendarRequest, GetPortfolioHistoryRequest
 
 from . import broker, data, journal
 from .live import LiveFeed
 from .fed import FedWatcher
 from .news import NewsWatcher
-from .config import ET, ROOT, runtime_dir, universe, variants
+from .config import ET, ROOT, runtime_dir, shadow_variants, universe, variants
 from .trades import round_trips, summarize
 
 log = logging.getLogger("bull.site")
@@ -40,6 +39,7 @@ class State:
         self.lock = threading.Lock()
         self.cached: tuple[float, dict] | None = None
         self.spy: tuple[float, list] | None = None
+        self.history: tuple[date, float, list, dict, list] | None = None
         self.bar_cache: dict[tuple[str, int], tuple[float, dict]] = {}
 
     def get(self) -> dict:
@@ -65,9 +65,27 @@ class State:
 
     def _spy_daily(self, start: date) -> list:
         if not self.spy or time.time() - self.spy[0] > 1800:
-            bars = data.daily_bars(self.dc, ["SPY"], start - timedelta(days=7), date.today() + timedelta(days=1))
+            bars = data.daily_bars(self.dc, ["SPY"], start - timedelta(days=7),
+                                   datetime.now(ET).date() + timedelta(days=1))
             self.spy = (time.time(), bars.get("SPY", []))
         return self.spy[1]
+
+    def _history(self, start: date, now: datetime):
+        """Refresh closed sessions together. Only today's orders need frequent polling."""
+        today = now.date()
+        if not self.history or self.history[0] != today or time.time() - self.history[1] > 300:
+            calendar = self.tc.get_calendar(GetCalendarRequest(start=start, end=today))
+            # A start without an end silently truncates Alpaca's response to one month.
+            hist = self.tc.get_portfolio_history(GetPortfolioHistoryRequest(
+                start=datetime.combine(start, datetime.min.time(), ET), end=now, timeframe="1D"))
+            marks = {datetime.fromtimestamp(ts, ET).date(): float(e)
+                     for ts, e in zip(hist.timestamp or [], hist.equity or []) if e is not None}
+            prior = broker.orders_between(self.tc, start, today - timedelta(days=1)) if start < today else []
+            self.history = today, time.time(), calendar, marks, prior
+        _, _, calendar, marks, prior = self.history
+        sessions = sorted(c.date for c in calendar if c.date < today or
+                          (c.date == today and c.open.time() <= now.time()))
+        return sessions, dict(marks), prior + broker.todays_orders(self.tc, today)
 
     def bars(self, symbol: str, minutes: int = 5) -> dict:
         key = (symbol.upper(), minutes)
@@ -86,36 +104,45 @@ class State:
         equity = float(account.equity)
         last_equity = float(account.last_equity or equity)
 
-        hist = self.tc.get_portfolio_history(GetPortfolioHistoryRequest(
-            start=datetime.combine(start, datetime.min.time(), ET), timeframe="1D"))
-        curve = [{"d": datetime.fromtimestamp(ts, ET).date().isoformat(), "equity": e}
-                 for ts, e in zip(hist.timestamp or [], hist.equity or []) if e]
-        today = datetime.now(ET).date().isoformat()
-        if not curve or curve[-1]["d"] != today:
-            curve.append({"d": today, "equity": equity})
-        base_eq = curve[0]["equity"] or acct_cfg["start_equity"]
-
+        now = datetime.now(ET)
+        today = now.date()
+        sessions, marks, orders = self._history(start, now)
+        active_today = today in sessions
+        if active_today:
+            marks[today] = equity
+        else:
+            last_equity = equity
+        base_eq = float(acct_cfg["start_equity"])
         spy = self._spy_daily(start)
         spy_before = [b for b in spy if b.t.date() < start]
-        spy_base = spy_before[-1].c if spy_before else (spy[0].o if spy else None)
-        spy_by_day = {b.t.date().isoformat(): b.c for b in spy}
-        last_spy = spy_base
-        for pt in curve:
-            pt["bull_pct"] = round((pt["equity"] / base_eq - 1) * 100, 2)
-            last_spy = spy_by_day.get(pt["d"], last_spy)
-            pt["spy_pct"] = round((last_spy / spy_base - 1) * 100, 2) if spy_base and last_spy else None
+        spy_base = spy_before[-1].c if spy_before else None
+        spy_by_day = {b.t.date(): b.c for b in spy}
+        curve, missing = [], []
+        previous = base_eq
+        for d in sessions:
+            mark = marks.get(d)
+            if mark is None:
+                missing.append(d.isoformat())
+            else:
+                price = spy_by_day.get(d)
+                curve.append({"d": d.isoformat(), "equity": mark,
+                              "net": round(mark - previous, 2) if previous is not None else None,
+                              "pct": (mark / previous - 1) * 100 if previous else None,
+                              "bull_pct": round((mark / base_eq - 1) * 100, 2),
+                              "spy_pct": round((price / spy_base - 1) * 100, 2) if price and spy_base else None})
+            previous = mark
 
-        intraday = self.tc.get_portfolio_history(GetPortfolioHistoryRequest(
-            period="1D", timeframe="5Min", intraday_reporting="market_hours"))
-        today_curve = [{"t": datetime.fromtimestamp(ts, ET).strftime("%H:%M"), "equity": e}
-                       for ts, e in zip(intraday.timestamp or [], intraday.equity or []) if e]
+        today_curve = []
+        if active_today:
+            intraday = self.tc.get_portfolio_history(GetPortfolioHistoryRequest(
+                period="1D", timeframe="5Min", intraday_reporting="market_hours"))
+            today_curve = [{"t": datetime.fromtimestamp(ts, ET).strftime("%H:%M"), "equity": e}
+                           for ts, e in zip(intraday.timestamp or [], intraday.equity or [])
+                           if e and datetime.fromtimestamp(ts, ET).date() == today]
 
-        orders = self.tc.get_orders(GetOrdersRequest(
-            status=QueryOrderStatus.ALL, after=datetime.combine(start, datetime.min.time(), ET),
-            limit=500, nested=True, direction="desc"))
-        vmap = {v["name"]: v["strategy"] for v in variants(self.cfg)}
+        vmap = {v["name"]: v["strategy"] for v in variants(self.cfg) + shadow_variants(self.cfg)}
         trips = round_trips(orders, vmap)
-        today_trips = [t for t in trips if t["t_entry"].startswith(today)]
+        today_trips = [t for t in trips if t["t_entry"].startswith(today.isoformat())]
 
         status = self._read_json("status.json") or {}
         stale = True
@@ -158,14 +185,18 @@ class State:
                                     for n, m in exp["results"].items()}}
         try:
             journal_view = journal.summary()
+            trial = journal.trial_summary(self.cfg)
         except Exception as exc:
             log.warning("journal summary failed: %s", exc)
             journal_view = None
+            trial = None
 
         return {
             "now": datetime.now(ET).isoformat(timespec="seconds"),
             "experiment": exp_view,
             "journal": journal_view,
+            "trial": trial,
+            "missing_history": missing,
             "shadow_order": [v["name"] for v in self.cfg.get("shadow", [])],
             "tape": [{"symbol": s, **quotes[s]} for s in tape if s in quotes],
             "watchlist": [{"symbol": s, **quotes.get(s, {})} for s in status.get("watchlist") or []],
@@ -178,7 +209,7 @@ class State:
                 "day_pnl": round(equity - last_equity, 2),
                 "day_pct": round((equity / last_equity - 1) * 100, 2) if last_equity else 0,
                 "since_start_pct": round((equity / base_eq - 1) * 100, 2),
-                "spy_since_start_pct": curve[-1].get("spy_pct"),
+                "spy_since_start_pct": curve[-1]["spy_pct"] if curve and previous is not None else None,
                 "start_date": acct_cfg["start_date"],
             },
             "curve": curve,
@@ -189,7 +220,7 @@ class State:
                 "pnl": float(p.unrealized_pl or 0),
             } for p in positions],
             "today_trades": today_trips,
-            "trades": trips[:500],
+            "trades": trips,
             "totals": summarize(trips),
             "today_totals": summarize(today_trips),
             "bakeoff": bake_view,

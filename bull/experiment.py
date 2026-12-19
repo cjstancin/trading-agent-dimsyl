@@ -1,6 +1,6 @@
 """Filter test: replay the pre-registered [[shadow]] variants over years of history.
 
-Compares the control (the live gap-and-go rule) against each filter and all filters combined,
+Compares the legacy baseline against each filter and all filters combined,
 with the same costs, sizing and portfolio rules as the bake-off. Writes runtime/experiment.json
 and never touches runtime/bakeoff.json, so the live engine is unaffected.
 """

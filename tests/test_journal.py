@@ -93,7 +93,8 @@ class JournalTests(unittest.TestCase):
         self.assertEqual((row["pnl"], row["rvol"], row["features_source"]), (4.0, "2.1", "matching shadow signal"))
         self.assertEqual(self.j.reconcile_day(DAY, [trip], [], {}, None), [])
         self.assertEqual(self.j.summary()["shadow"]["gap_early"]["net"], 2.0)
-        self.assertEqual(self.j.summary()["real"]["net"], 4.0)
+        self.assertEqual(self.j.summary()["real"]["gross"], 4.0)
+        self.assertNotIn("net", self.j.summary()["real"])
 
 
 if __name__ == "__main__":

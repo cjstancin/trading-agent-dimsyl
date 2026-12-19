@@ -65,7 +65,12 @@ def variants(cfg: dict) -> list[dict]:
 
 
 def shadow_variants(cfg: dict) -> list[dict]:
-    return cfg.get("shadow", [])
+    pool = list(cfg.get("shadow", []))
+    if "trial" in cfg:
+        early = next(v for v in pool if v["name"] == "gap_early")
+        params = {**early["params"], "max_gap_exclusive": cfg["trial"]["max_gap_exclusive"]}
+        pool.append({**early, "name": "gap_small", "params": params})
+    return pool
 
 
 def universe() -> list[str]:
